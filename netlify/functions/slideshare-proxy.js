@@ -3,8 +3,9 @@
 // 2) Fetch canonical URL via Google Translate mirror (direct SlideShare serves
 //    a client challenge to cloud IPs); ID-only mirror URL redirects to the
 //    canonical slug, then slug variants / direct / regional as fallbacks.
-// 3) Total slides from page metadata; generate every image URL from the
-//    CDN pattern (works for decks with >100 slides). JSON, CORS: *
+// 3) Slide images: group by CDN base, prefer the og:image deck's group (not
+//    recommended decks). Total from metadata; generate every image URL from
+//    the pattern (works >100 slides). Width upgrade is HEAD-validated.
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
 const UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36';
@@ -23,16 +24,7 @@ function slugForId(html,id){
 }
 async function canonicalSlug(id,slug,attempts){
  const words=slug.replace(/-\d+$/,'').replace(/-/g,' ');
- const qs=[
-  ['duckduckgo','site:slideshare.net/slideshow/ "'+id+'"'],
-  ['bing','site:slideshare.net/slideshow/ "'+id+'"'],
-  ['duckduckgo-lite','slideshare "'+words+'" '+id],
-  ['bing','slideshare "'+words+'" '+id],
-  ['brave','"'+id+'" slideshare'],
-  ['mojeek','slideshare '+words+' '+id],
-  ['bing','slideshare "'+words+'"'],
-  ['brave','slideshare "'+words+'"']
- ];
+ const qs=[['duckduckgo','site:slideshare.net/slideshow/ "'+id+'"'],['bing','site:slideshare.net/slideshow/ "'+id+'"'],['duckduckgo-lite','slideshare "'+words+'" '+id],['bing','slideshare "'+words+'" '+id],['brave','"'+id+'" slideshare'],['mojeek','slideshare '+words+' '+id],['bing','slideshare "'+words+'"'],['brave','slideshare "'+words+'"']];
  const bases={bing:'https://www.bing.com/search?q=',duckduckgo:'https://html.duckduckgo.com/html/?q=','duckduckgo-lite':'https://lite.duckduckgo.com/lite/?q=',brave:'https://search.brave.com/search?q=',mojeek:'https://www.mojeek.com/search?q='};
  for(const[engine,query]of qs){
   try{const r=await get(bases[engine]+encodeURIComponent(query));const s=slugForId(r.html,id);attempts.push({search:engine,query,status:r.status,bytes:r.html.length,slug:s});if(s)return s;}
@@ -41,12 +33,7 @@ async function canonicalSlug(id,slug,attempts){
  return null;
 }
 function totalFromMetadata(clean,parsedMax){
- const keyed=[
-  /"(?:totalSlides|total_slides|slideCount|slidesCount|slides_count|numberOfSlides|numSlides|pageCount|totalPages|total_pages)"\s*:\s*"?(\d{1,4})/gi,
-  /(?:data-total-slides|data-slide-count|data-total-pages|total-slides|slide-count)\s*=\s*["'](\d{1,4})/gi,
-  /Slide\s+\d+\s+of\s+(\d{1,4})/gi,
-  /"slides"\s*:\s*\{[^}]{0,200}?"(?:count|total)"\s*:\s*(\d{1,4})/gi
- ];
+ const keyed=[/"(?:totalSlides|total_slides|slideCount|slidesCount|slides_count|numberOfSlides|numSlides|pageCount|totalPages|total_pages)"\s*:\s*"?(\d{1,4})/gi,/(?:data-total-slides|data-slide-count|data-total-pages|total-slides|slide-count)\s*=\s*["'](\d{1,4})/gi,/Slide\s+\d+\s+of\s+(\d{1,4})/gi,/"slides"\s*:\s*\{[^}]{0,200}?"(?:count|total)"\s*:\s*(\d{1,4})/gi];
  const counts=new Map();
  for(const re of keyed){let m;while((m=re.exec(clean))){const n=parseInt(m[1],10);if(n>0&&n<=2000)counts.set(n,(counts.get(n)||0)+1);}}
  if(counts.size){let best=null,bn=-1;for(const[n,c]of counts){if(c>bn||(c===bn&&n>best)){best=n;bn=c;}}return{total:best,via:'keyed-metadata',candidates:[...counts.keys()]};}
@@ -56,15 +43,19 @@ function totalFromMetadata(clean,parsedMax){
 }
 function parse(html){
  const clean=decodeAll(html);
- const tm=clean.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)||clean.match(/<title[^>]*>([^<]+)<\/title>/i);
+ const tm=clean.match(/<meta[^>]+property=["']og:title["'][^>]+content="([^"]+)"/i)||clean.match(/<title[^>]*>([^<]+)<\/title>/i);
+ const og=clean.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
  const found=clean.match(/https?:\/\/[^"'\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>]*)?/gi)||[];
  const groups=new Map();
  for(const item of found){const url=item.replace(/[),.;]+$/,'');if(!/slidesharecdn\.com/i.test(url))continue;if(/avatar|logo|sprite/i.test(url))continue;const m=url.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(!m)continue;const base=m[1],index=parseInt(m[2],10),width=parseInt(m[3],10);if(!groups.has(base))groups.set(base,new Map());const g=groups.get(base);const prev=g.get(index);if(!prev||width>prev.width)g.set(index,{index,width,url});}
  let slides=[];
- for(const g of groups.values()){const arr=[...g.values()].sort((a,b)=>a.index-b.index);if(arr.length>slides.length)slides=arr;}
+ const ogBase=og?((og[1].match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i)||[])[1]):null;
+ if(ogBase&&groups.has(ogBase))slides=[...groups.get(ogBase).values()].sort((a,b)=>a.index-b.index);
+ else if(og){const m=og[1].match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(m)slides=[{index:parseInt(m[2],10),width:parseInt(m[3],10),url:og[1]}];}
+ if(!slides.length)for(const g of groups.values()){const arr=[...g.values()].sort((a,b)=>a.index-b.index);if(arr.length>slides.length)slides=arr;}
  const parsedMax=slides.length?Math.max(...slides.map(s=>s.index)):0;
  const meta=totalFromMetadata(clean,parsedMax);
- return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates};
+ return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:og?og[1]:null};
 }
 exports.handler=async(event)=>{
  if(event.httpMethod==='OPTIONS')return{statusCode:204,headers:CORS,body:''};
@@ -94,10 +85,11 @@ exports.handler=async(event)=>{
   }catch(e){attempts.push({url:u,error:String((e&&e.message)||e)});}
  }
  if(!best||!best.slides.length)return reply(502,{error:'SlideShare fetch returned no slide images',source:target.toString(),id,canonicalSlug:canonical,count:0,images:[],slides:[],attempts:q.summary?attempts.filter(a=>a.slug||a.parsed):attempts});
- const want=parseInt(q.width,10)||638;
+ const template=best.slides.reduce((a,b)=>b.width>a.width?b:a,best.slides[0]);
+ let want=parseInt(q.width,10)||638;
+ if(want>template.width){try{const probe=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');const hr=await fetch(probe,{method:'HEAD',headers:{'User-Agent':UA}});if(!hr.ok)want=template.width;}catch{want=template.width;}}
  const total=Math.min(2000,Math.max(best.total||0,best.parsedMax,best.slides.length));
  const byIndex=new Map(best.slides.map(s=>[s.index,s]));
- const template=best.slides.reduce((a,b)=>b.width>a.width?b:a,best.slides[0]);
  const slides=[];
  for(let i=1;i<=total;i++){
   const s=byIndex.get(i);
@@ -111,6 +103,6 @@ exports.handler=async(event)=>{
  if(!canonical)canonical=finalSlug;
  const out={title:best.title,source:target.toString(),canonical:id?'https://www.slideshare.net/slideshow/'+usedSlug+'/'+id:null,canonicalSlug:canonical,usedSlug,id,total,count:slides.length,parsed:best.slides.length,totalVia:best.totalVia,images:slides.map(s=>s.url),slides};
  if(q.summary)return reply(200,{title:out.title,id,canonicalSlug:canonical,usedSlug,total,count:out.count,parsed:out.parsed,totalVia:best.totalVia,first:slides[0].url,last:slides[slides.length-1].url});
- if(q.debug){out.attempts=attempts;out.fetched=bestUrl;out.finalUrl=bestFinal;out.totalCandidates=best.totalCandidates;}
+ if(q.debug){out.attempts=attempts;out.fetched=bestUrl;out.finalUrl=bestFinal;out.totalCandidates=best.totalCandidates;out.ogImage=best.ogImage;}
  return reply(200,out,{'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400'});
 };
