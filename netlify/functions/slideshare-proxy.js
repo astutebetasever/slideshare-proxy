@@ -1,9 +1,10 @@
 // slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1][&nocache=1]
-// LEAN (credit-saving): translate-mirror ID-only first, max 3 mirror combos,
-// EARLY EXIT after 2x 404/410 (deck gone) or any 429; search only fallback
-// (3 queries max). Success cached 24h in-memory + CDN s-maxage=86400;
-// failures negative-cached 6h. Total from metadata; images pattern-
-// generated (>100 OK); og:image group; width HEAD-validated. CORS: *
+// LEAN (credit-saving): given-slug translate mirror FIRST (max 2 combos),
+// ID-only mirror only as fallback (max 3), EARLY EXIT after 2x ID-only
+// 404/410 (deck gone) or any 429; search only fallback (3 queries max).
+// Success cached 24h in-memory + CDN s-maxage=86400; failures negative-
+// cached 6h. Total from metadata; images pattern-generated (>100 OK);
+// og:image group; width HEAD-validated. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const CACHE_HDR={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=86400, stale-while-revalidate=604800'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
@@ -84,12 +85,12 @@ exports.handler=async(event)=>{
   return reply(200,out,CACHE_HDR);
  }}
  const attempts=[];const tried=new Set();
- let best=null,bestUrl=null,bestFinal=null,route=null,canonical=null,gone=0,rateLimited=false,lastStatus=null;
+ let best=null,bestUrl=null,bestFinal=null,route=null,canonical=null,gone=0,rateLimited=false;
  const ok=p=>p.slides.length>1||(p.slides.length>=1&&p.total>=p.slides.length);
  async function tryFetch(u,label,force){
   if(!force&&tried.has(u))return false;tried.add(u);
-  try{const r=await get(u);lastStatus=r.status;const p=parse(r.html);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,bytes:r.html.length,ms:Date.now()-t0});
-   if(r.status===404||r.status===410)gone++;
+  try{const r=await get(u);const p=parse(r.html);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,bytes:r.html.length,ms:Date.now()-t0});
+   if((r.status===404||r.status===410)&&label.startsWith('translate-id-only'))gone++;
    if(r.status===429)rateLimited=true;
    const score=Math.max(p.total||0,p.parsedMax);
    if(p.slides.length&&(!best||score>Math.max(best.total||0,best.parsedMax))){best=p;bestUrl=u;bestFinal=r.finalUrl;route=label;}
@@ -100,21 +101,24 @@ exports.handler=async(event)=>{
   const combos=mirrorCombos(id,path).slice(0,limit||3);
   for(let i=0;i<combos.length;i++){
    if(await tryFetch(combos[i].url,label+':'+combos[i].host+'/'+combos[i].tl))return true;
-   if(gone>=2||rateLimited)return false; // early exit: deck gone or mirror throttling
+   if(gone>=2||rateLimited)return false;
    if(i<combos.length-1)await sleep(150);
   }
   return false;
  }
  function fail(){
   const err={error:'SlideShare fetch returned no slide images',source:target.toString(),id,canonicalSlug:canonical,route,gone:gone>=2,rateLimited,cached:false,count:0,images:[],slides:[],ms:Date.now()-t0,attempts};
-  if(cacheKey)CACHE.set(cacheKey,{error:{...err,attempts:q.summary?attempts:attempts},expires:Date.now()+NEG_TTL});
+  if(cacheKey)CACHE.set(cacheKey,{error:{...err},expires:Date.now()+NEG_TTL});
   return reply(502,err);
  }
  let done=false;
- if(id)done=await tryMirror('/slideshow/'+id,'translate-id-only',3);
- if(!done&&(gone>=2||rateLimited))return fail(); // early exit, no search/variants burn
- if(!done&&id&&givenSlug)done=await tryMirror('/slideshow/'+givenSlug+'/'+id,'translate-given-slug',1);
- if(!done&&id&&gone<2&&!rateLimited){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',1);}
+ // 1) given slug on translate mirror first
+ if(id&&givenSlug)done=await tryMirror('/slideshow/'+givenSlug+'/'+id,'translate-given-slug',2);
+ // 2) ID-only mirror only as fallback (redirects to canonical slug)
+ if(!done&&id&&!rateLimited)done=await tryMirror('/slideshow/'+id,'translate-id-only',3);
+ if(!done&&(gone>=2||rateLimited))return fail();
+ // 3) search fallback only
+ if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',1);}
  if(!done&&gone<2&&!rateLimited){
   const bare=givenSlug.replace(new RegExp('-'+id+'$'),'');
   for(const s of[...new Set([bare+'-'+id,bare+'-pdf'].filter(Boolean))]){if(id&&await tryMirror('/slideshow/'+s+'/'+id,'translate-variant',1)){done=true;break;}}
