@@ -1,10 +1,10 @@
 // slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1][&nocache=1]
 // Given-slug mirror FIRST (max 3), ID-only fallback (max 6 mirror combos),
-// early exit 3x ID-only 404/410 or any 429; search fallback (3 queries).
-// Group match: og base / og segment / og filename core (ss_thumbnails
-// decks) / final canonical slug / given slug / title slug, or group whose
-// size/max-index exactly equals og metadata total. Wrong groups rejected.
-// 100-cap: metadata total, else probe 101+ HEAD. Cache 24h/6h. CORS: *
+// early exit 3x ID-only 404/410 or 3x 429 (single 429 retries other
+// host/lang combos with backoff); search fallback (3 queries).
+// Group match: og base/segment/filename-core, final/given/title slug,
+// word-overlap scoring vs slug/title/og-core, or exact og-total group.
+// Wrong groups rejected. 100-cap metadata/probe. Cache 24h/6h. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const CACHE_HDR={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=86400, stale-while-revalidate=604800'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
@@ -64,11 +64,13 @@ function parse(html,id,givenSlug,finalSlug){
  const titleSlug=tm?tm[1].toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''):'';
  const rawTokens=[ogSeg,ogCore,finalSlug,givenSlug,titleSlug].filter(Boolean).map(s=>s.toLowerCase());
  const tokens=[...rawTokens,...rawTokens.map(s=>s.replace(/-/g,''))];
+ const stop=new Set(['the','and','for','with','from','your','you','how','what','slideshare','final','presentation','slides','slide','pdf']);
+ const words=[...new Set(rawTokens.join('-').split('-').filter(w=>w.length>=4&&!stop.has(w)&&!/^\d+$/.test(w)))];
  const metaPre=totalFromOgMetadata(clean,1,ogBase,id);
  if(ogBase&&groups.has(ogBase))slides=[...groups.get(ogBase).values()].sort((a,b)=>a.index-b.index);
  else{
-  let bestKey=null,bestLen=0;
-  for(const[base,g]of groups){const low=base.toLowerCase();const lowFlat=low.replace(/-/g,'');if(tokens.some(t=>t.length>=8&&(low.includes(t)||lowFlat.includes(t)))&&g.size>bestLen){bestKey=base;bestLen=g.size;}}
+  let bestKey=null,bestLen=0,bestScore=0;
+  for(const[base,g]of groups){const low=base.toLowerCase();const lowFlat=low.replace(/-/g,'');const exact=tokens.some(t=>t.length>=8&&(low.includes(t)||lowFlat.includes(t)));const hits=words.filter(w=>lowFlat.includes(w));const score=exact?99:hits.length+(hits.some(w=>w.length>=8)?0.5:0);if((exact||hits.length>=2||(hits.length===1&&hits[0].length>=8))&&(score>bestScore||(score===bestScore&&g.size>bestLen))){bestKey=base;bestLen=g.size;bestScore=score;}}
   if(!bestKey&&metaPre.total){for(const[base,g]of groups){const mx=Math.max(...g.keys());if((g.size===metaPre.total||mx===metaPre.total)&&g.size>bestLen){bestKey=base;bestLen=g.size;}}}
   if(bestKey)slides=[...groups.get(bestKey).values()].sort((a,b)=>a.index-b.index);
   else if(ogUrl){const m=ogUrl.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(m)slides=[{index:parseInt(m[2],10),width:parseInt(m[3],10),url:ogUrl}];else groupRejected=groups.size>0;}
@@ -76,7 +78,8 @@ function parse(html,id,givenSlug,finalSlug){
  }
  const parsedMax=slides.length?Math.max(...slides.map(s=>s.index)):0;
  const meta=totalFromOgMetadata(clean,parsedMax,ogBase,id);
- return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:ogUrl,groupRejected};
+ const groupInfo=[...groups.entries()].map(([b,g])=>({base:b.slice(-70),size:g.size,max:Math.max(...g.keys())})).sort((a,b)=>b.size-a.size).slice(0,5);
+ return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:ogUrl,groupRejected,groupInfo};
 }
 async function probeTotal(template,parsedMax){
  const urlFor=i=>template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-$2.$3');
@@ -115,13 +118,13 @@ exports.handler=async(event)=>{
   return reply(200,out,CACHE_HDR);
  }}
  const attempts=[];const tried=new Set();
- let best=null,bestUrl=null,bestFinal=null,route=null,canonical=null,gone=0,rateLimited=false;
+ let best=null,bestUrl=null,bestFinal=null,route=null,canonical=null,gone=0,rateLimitedCount=0;
  const ok=p=>p.slides.length>1||(p.slides.length>=1&&p.total>=p.slides.length);
  async function tryFetch(u,label){
   if(tried.has(u))return false;tried.add(u);
-  try{const r=await get(u);const finalSlug=id?slugForId(r.finalUrl,id):null;const p=parse(r.html,id,givenSlug,finalSlug);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,ogImage:p.ogImage,bytes:r.html.length,ms:Date.now()-t0});
+  try{const r=await get(u);const finalSlug=id?slugForId(r.finalUrl,id):null;const p=parse(r.html,id,givenSlug,finalSlug);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,groups:p.groupInfo,ogImage:p.ogImage,bytes:r.html.length,ms:Date.now()-t0});
    if((r.status===404||r.status===410)&&label.startsWith('translate-id-only'))gone++;
-   if(r.status===429)rateLimited=true;
+   if(r.status===429)rateLimitedCount++;
    const score=Math.max(p.total||0,p.parsedMax);
    if(p.slides.length&&(!best||score>Math.max(best.total||0,best.parsedMax))){best=p;bestUrl=u;bestFinal=r.finalUrl;route=label;}
    return ok(p);
@@ -130,23 +133,24 @@ exports.handler=async(event)=>{
  async function tryMirror(path,label,limit){
   const combos=mirrorCombos(id,path).slice(0,limit||3);
   for(let i=0;i<combos.length;i++){
+   const before429=rateLimitedCount;
    if(await tryFetch(combos[i].url,label+':'+combos[i].host+'/'+combos[i].tl))return true;
-   if(gone>=3||rateLimited)return false;
-   if(i<combos.length-1)await sleep(200*(i+1));
+   if(gone>=3||rateLimitedCount>=3)return false;
+   if(i<combos.length-1)await sleep(rateLimitedCount>before429?900:200*(i+1));
   }
   return false;
  }
  function fail(){
-  const err={error:'SlideShare fetch returned no slide images',source:target.toString(),id,canonicalSlug:canonical,route,gone:gone>=3,rateLimited,cached:false,count:0,images:[],slides:[],ms:Date.now()-t0,attempts};
+  const err={error:'SlideShare fetch returned no slide images',source:target.toString(),id,canonicalSlug:canonical,route,gone:gone>=3,rateLimited:rateLimitedCount>0,cached:false,count:0,images:[],slides:[],ms:Date.now()-t0,attempts};
   if(cacheKey)CACHE.set(cacheKey,{error:{...err},expires:Date.now()+NEG_TTL});
   return reply(502,err);
  }
  let done=false;
  if(id&&givenSlug)done=await tryMirror('/slideshow/'+givenSlug+'/'+id,'translate-given-slug',3);
- if(!done&&id&&!rateLimited)done=await tryMirror('/slideshow/'+id,'translate-id-only',6);
- if(!done&&(gone>=3||rateLimited))return fail();
- if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',3);}
- if(!done&&gone<3&&!rateLimited&&givenSlug){
+ if(!done&&id&&rateLimitedCount<3)done=await tryMirror('/slideshow/'+id,'translate-id-only',6);
+ if(!done&&gone>=3)return fail();
+ if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical&&rateLimitedCount<3)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',3);}
+ if(!done&&gone<3&&rateLimitedCount<3&&givenSlug){
   const bare=givenSlug.replace(new RegExp('-'+id+'$'),'');
   for(const s of[...new Set([bare+'-'+id,bare+'-pdf'].filter(Boolean))]){if(id&&await tryMirror('/slideshow/'+s+'/'+id,'translate-variant',2)){done=true;break;}}
  }
