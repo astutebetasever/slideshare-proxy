@@ -1,12 +1,10 @@
 // slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1][&nocache=1]
-// Given-slug translate mirror FIRST (max 3), ID-only fallback (max 5,
-// more mirror retry for failing links), early exit 3x ID-only 404/410
-// or any 429; search fallback (3 queries).
-// 100-CAP FIX: HTML parses at most 100 slides; total from og-deck metadata
-// (Slide x of N, keyed totals / "N slides" near og:image base or deck ID);
-// if parsed hits 100 cap and metadata total missing/<=100, probe slide
-// 101+ image existence (HEAD, exponential+binary) for exact total.
-// WRONG GROUP REJECT: only og-matching group. Cache 24h/6h. CORS: *
+// Given-slug mirror FIRST (max 3), ID-only fallback (max 6 mirror combos),
+// early exit 3x ID-only 404/410 or any 429; search fallback (3 queries).
+// Group match: og base / og segment / og filename core (ss_thumbnails
+// decks) / final canonical slug / given slug / title slug, or group whose
+// size/max-index exactly equals og metadata total. Wrong groups rejected.
+// 100-cap: metadata total, else probe 101+ HEAD. Cache 24h/6h. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const CACHE_HDR={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=86400, stale-while-revalidate=604800'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
@@ -27,7 +25,7 @@ function slugForId(html,id){
  return best;
 }
 async function canonicalSlug(id,slug,attempts){
- const words=slug.replace(/-\d+$/,'').replace(/-/g,' ');
+ const words=(slug||'').replace(/-\d+$/,'').replace(/-/g,' ');
  const qs=[['duckduckgo','site:slideshare.net/slideshow/ "'+id+'"'],['bing','site:slideshare.net/slideshow/ "'+id+'"'],['bing','slideshare "'+words+'" '+id]];
  const bases={bing:'https://www.bing.com/search?q=',duckduckgo:'https://html.duckduckgo.com/html/?q='};
  for(const[engine,query]of qs){
@@ -49,7 +47,7 @@ function totalFromOgMetadata(clean,parsedMax,ogBase,id){
  if(counts.size){let best=null,bn=-1;for(const[n,c]of counts){if(c>bn||(c===bn&&n>best)){best=n;bn=c;}}return{total:best,via:'og-keyed-metadata',candidates:[...counts.keys()]};}
  return{total:null,via:null,candidates:[]};
 }
-function parse(html,id,givenSlug){
+function parse(html,id,givenSlug,finalSlug){
  const clean=decodeAll(html);
  const tm=clean.match(/<meta[^>]+property=["']og:title["'][^>]+content="([^"]+)"/i)||clean.match(/<meta[^>]+content="([^"]+)"[^>]+property=["']og:title["']/i)||clean.match(/<title[^>]*>([^<]+)<\/title>/i);
  const og=clean.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)||clean.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
@@ -59,13 +57,19 @@ function parse(html,id,givenSlug){
  let slides=[];let groupRejected=false;
  const ogUrl=og?og[1]:null;
  const ogBase=ogUrl?((ogUrl.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i)||[])[1]):null;
- const ogSeg=ogUrl?((ogUrl.match(/slidesharecdn\.com\/([^/]+)\//i)||[])[1]):null;
+ let ogSeg=ogUrl?((ogUrl.match(/slidesharecdn\.com\/([^/]+)\//i)||[])[1]):null;
+ if(ogSeg==='ss_thumbnails')ogSeg=null;
+ const ogFile=ogUrl?ogUrl.split('/').pop().replace(/\.(?:jpg|jpeg|png|webp).*$/i,''):'';
+ const ogCore=ogFile.replace(/-\d{6,}.*$/,'').replace(/-thumbnail$/,'');
  const titleSlug=tm?tm[1].toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''):'';
- const tokens=[ogSeg,givenSlug,titleSlug].filter(Boolean).map(s=>s.toLowerCase());
+ const rawTokens=[ogSeg,ogCore,finalSlug,givenSlug,titleSlug].filter(Boolean).map(s=>s.toLowerCase());
+ const tokens=[...rawTokens,...rawTokens.map(s=>s.replace(/-/g,''))];
+ const metaPre=totalFromOgMetadata(clean,1,ogBase,id);
  if(ogBase&&groups.has(ogBase))slides=[...groups.get(ogBase).values()].sort((a,b)=>a.index-b.index);
  else{
   let bestKey=null,bestLen=0;
-  for(const[base,g]of groups){const low=base.toLowerCase();if(tokens.some(t=>t.length>=8&&low.includes(t))&&g.size>bestLen){bestKey=base;bestLen=g.size;}}
+  for(const[base,g]of groups){const low=base.toLowerCase();const lowFlat=low.replace(/-/g,'');if(tokens.some(t=>t.length>=8&&(low.includes(t)||lowFlat.includes(t)))&&g.size>bestLen){bestKey=base;bestLen=g.size;}}
+  if(!bestKey&&metaPre.total){for(const[base,g]of groups){const mx=Math.max(...g.keys());if((g.size===metaPre.total||mx===metaPre.total)&&g.size>bestLen){bestKey=base;bestLen=g.size;}}}
   if(bestKey)slides=[...groups.get(bestKey).values()].sort((a,b)=>a.index-b.index);
   else if(ogUrl){const m=ogUrl.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(m)slides=[{index:parseInt(m[2],10),width:parseInt(m[3],10),url:ogUrl}];else groupRejected=groups.size>0;}
   else groupRejected=groups.size>0;
@@ -87,8 +91,8 @@ async function probeTotal(template,parsedMax){
 const MIRROR_HOSTS=['www','de','pt','es','fr'];
 const MIRROR_LANGS=['en','es','fr','de','pt','hi','ur'];
 function mirrorCombos(id,path){
- const start=id?parseInt(id,10)%35:0;const out=[];
- for(let i=0;i<5;i++){const h=MIRROR_HOSTS[(start+i)%MIRROR_HOSTS.length];const tl=MIRROR_LANGS[(start+i)%MIRROR_LANGS.length];out.push({host:h,tl,url:'https://'+h+'-slideshare-net.translate.goog'+path+'?_x_tr_sl=auto&_x_tr_tl='+tl+'&_x_tr_hl='+tl});}
+ const start=id?parseInt(id,10)%35:0;const out=[];const seen=new Set();
+ for(let i=0;i<10;i++){const h=MIRROR_HOSTS[(start+i)%MIRROR_HOSTS.length];const tl=MIRROR_LANGS[(start+Math.floor(i/2)+i)%MIRROR_LANGS.length];const key=h+'/'+tl;if(seen.has(key))continue;seen.add(key);out.push({host:h,tl,url:'https://'+h+'-slideshare-net.translate.goog'+path+'?_x_tr_sl=auto&_x_tr_tl='+tl+'&_x_tr_hl='+tl});}
  return out;
 }
 exports.handler=async(event)=>{
@@ -115,7 +119,7 @@ exports.handler=async(event)=>{
  const ok=p=>p.slides.length>1||(p.slides.length>=1&&p.total>=p.slides.length);
  async function tryFetch(u,label){
   if(tried.has(u))return false;tried.add(u);
-  try{const r=await get(u);const p=parse(r.html,id,givenSlug);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,ogImage:p.ogImage,bytes:r.html.length,ms:Date.now()-t0});
+  try{const r=await get(u);const finalSlug=id?slugForId(r.finalUrl,id):null;const p=parse(r.html,id,givenSlug,finalSlug);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,ogImage:p.ogImage,bytes:r.html.length,ms:Date.now()-t0});
    if((r.status===404||r.status===410)&&label.startsWith('translate-id-only'))gone++;
    if(r.status===429)rateLimited=true;
    const score=Math.max(p.total||0,p.parsedMax);
@@ -139,10 +143,10 @@ exports.handler=async(event)=>{
  }
  let done=false;
  if(id&&givenSlug)done=await tryMirror('/slideshow/'+givenSlug+'/'+id,'translate-given-slug',3);
- if(!done&&id&&!rateLimited)done=await tryMirror('/slideshow/'+id,'translate-id-only',5);
+ if(!done&&id&&!rateLimited)done=await tryMirror('/slideshow/'+id,'translate-id-only',6);
  if(!done&&(gone>=3||rateLimited))return fail();
- if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',2);}
- if(!done&&gone<3&&!rateLimited){
+ if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',3);}
+ if(!done&&gone<3&&!rateLimited&&givenSlug){
   const bare=givenSlug.replace(new RegExp('-'+id+'$'),'');
   for(const s of[...new Set([bare+'-'+id,bare+'-pdf'].filter(Boolean))]){if(id&&await tryMirror('/slideshow/'+s+'/'+id,'translate-variant',2)){done=true;break;}}
  }
@@ -152,7 +156,6 @@ exports.handler=async(event)=>{
  if(want>template.width){try{const probe=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');const hr=await fetch(probe,{method:'HEAD',headers:{'User-Agent':UA}});if(!hr.ok)want=template.width;}catch{want=template.width;}}
  let total=Math.min(2000,Math.max(best.total||0,best.parsedMax,best.slides.length));
  let totalVia=best.totalVia;
- // 100-cap: parsed hit HTML cap but metadata total missing/capped -> probe.
  if(best.parsedMax>=100&&total<=100){const probed=await probeTotal(template,best.parsedMax);if(probed>total){total=probed;totalVia='probe-101+';}}
  const byIndex=new Map(best.slides.map(s=>[s.index,s]));
  const slides=[];
