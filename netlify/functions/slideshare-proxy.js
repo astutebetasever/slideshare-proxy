@@ -4,8 +4,9 @@
 // 3x ID-only 404/410 or any 429; search fallback (3 queries).
 // TOTAL: only og-deck metadata (Slide x of N player labels, or keyed
 // totals near og:image base / deck ID) — related-deck counts rejected.
-// WRONG GROUP REJECT: only og:image CDN group accepted; no largest-group
-// fallback. Cache: success 24h + CDN s-maxage=86400, failure 6h. CORS: *
+// WRONG GROUP REJECT: only group matching og:image base / og path segment
+// / given slug / title slug accepted; no largest-group fallback.
+// Cache: success 24h + CDN s-maxage=86400, failure 6h. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const CACHE_HDR={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=86400, stale-while-revalidate=604800'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
@@ -36,11 +37,9 @@ async function canonicalSlug(id,slug,attempts){
  return null;
 }
 function totalFromOgMetadata(clean,parsedMax,ogBase,id){
- // 1) Player labels "Slide x of N" belong to the og deck only.
  const slideOf=new Map();
  for(const m of clean.matchAll(/Slide\s+(\d+)\s+of\s+(\d{1,4})/gi)){const n=parseInt(m[2],10);if(n>0&&n<=2000)slideOf.set(n,(slideOf.get(n)||0)+1);}
  if(slideOf.size){let best=null,bn=-1;for(const[n,c]of slideOf){if(c>bn||(c===bn&&n>best)){best=n;bn=c;}}return{total:best,via:'og-slide-of',candidates:[...slideOf.keys()]};}
- // 2) Keyed totals ONLY near og:image base or deck ID (related decks rejected).
  const keyed=/"(?:totalSlides|total_slides|slideCount|slidesCount|slides_count|numberOfSlides|numSlides|pageCount|totalPages|total_pages)"\s*:\s*"?(\d{1,4})/gi;
  const anchors=[];
  if(ogBase){let i=clean.indexOf(ogBase);while(i>=0&&anchors.length<5){anchors.push(i);i=clean.indexOf(ogBase,i+1);}}
@@ -50,22 +49,31 @@ function totalFromOgMetadata(clean,parsedMax,ogBase,id){
  if(counts.size){let best=null,bn=-1;for(const[n,c]of counts){if(c>bn||(c===bn&&n>best)){best=n;bn=c;}}return{total:best,via:'og-keyed-metadata',candidates:[...counts.keys()]};}
  return{total:null,via:null,candidates:[]};
 }
-function parse(html,id){
+function parse(html,id,givenSlug){
  const clean=decodeAll(html);
- const tm=clean.match(/<meta[^>]+property=["']og:title["'][^>]+content="([^"]+)"/i)||clean.match(/<title[^>]*>([^<]+)<\/title>/i);
- const og=clean.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+ const tm=clean.match(/<meta[^>]+property=["']og:title["'][^>]+content="([^"]+)"/i)||clean.match(/<meta[^>]+content="([^"]+)"[^>]+property=["']og:title["']/i)||clean.match(/<title[^>]*>([^<]+)<\/title>/i);
+ const og=clean.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)||clean.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
  const found=clean.match(/https?:\/\/[^"'\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>]*)?/gi)||[];
  const groups=new Map();
  for(const item of found){const url=item.replace(/[),.;]+$/,'');if(!/slidesharecdn\.com/i.test(url))continue;if(/avatar|logo|sprite/i.test(url))continue;const m=url.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(!m)continue;const base=m[1],index=parseInt(m[2],10),width=parseInt(m[3],10);if(!groups.has(base))groups.set(base,new Map());const g=groups.get(base);const prev=g.get(index);if(!prev||width>prev.width)g.set(index,{index,width,url});}
- // WRONG GROUP REJECT: only the og:image deck's group; no largest fallback.
  let slides=[];let groupRejected=false;
- const ogBase=og?((og[1].match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i)||[])[1]):null;
+ const ogUrl=og?og[1]:null;
+ const ogBase=ogUrl?((ogUrl.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i)||[])[1]):null;
+ const ogSeg=ogUrl?((ogUrl.match(/slidesharecdn\.com\/([^/]+)\//i)||[])[1]):null;
+ const titleSlug=tm?tm[1].toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''):'';
+ const tokens=[ogSeg,givenSlug,titleSlug].filter(Boolean).map(s=>s.toLowerCase());
  if(ogBase&&groups.has(ogBase))slides=[...groups.get(ogBase).values()].sort((a,b)=>a.index-b.index);
- else if(og){const m=og[1].match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(m)slides=[{index:parseInt(m[2],10),width:parseInt(m[3],10),url:og[1]}];}
- else groupRejected=groups.size>0;
+ else{
+  // Accept only a group whose base contains og segment / given slug / title slug.
+  let bestKey=null,bestLen=0;
+  for(const[base,g]of groups){const low=base.toLowerCase();if(tokens.some(t=>t.length>=8&&low.includes(t))&&g.size>bestLen){bestKey=base;bestLen=g.size;}}
+  if(bestKey)slides=[...groups.get(bestKey).values()].sort((a,b)=>a.index-b.index);
+  else if(ogUrl){const m=ogUrl.match(/^(.*?)-(\d+)-(\d+)\.(?:jpg|jpeg|png|webp)/i);if(m)slides=[{index:parseInt(m[2],10),width:parseInt(m[3],10),url:ogUrl}];else groupRejected=groups.size>0;}
+  else groupRejected=groups.size>0;
+ }
  const parsedMax=slides.length?Math.max(...slides.map(s=>s.index)):0;
  const meta=totalFromOgMetadata(clean,parsedMax,ogBase,id);
- return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:og?og[1]:null,groupRejected};
+ return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:ogUrl,groupRejected};
 }
 const MIRROR_HOSTS=['www','de','pt','es','fr'];
 const MIRROR_LANGS=['en','es','fr','de','pt','hi','ur'];
@@ -97,7 +105,7 @@ exports.handler=async(event)=>{
  const ok=p=>p.slides.length>1||(p.slides.length>=1&&p.total>=p.slides.length);
  async function tryFetch(u,label){
   if(tried.has(u))return false;tried.add(u);
-  try{const r=await get(u);const p=parse(r.html,id);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,bytes:r.html.length,ms:Date.now()-t0});
+  try{const r=await get(u);const p=parse(r.html,id,givenSlug);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,ogImage:p.ogImage,bytes:r.html.length,ms:Date.now()-t0});
    if((r.status===404||r.status===410)&&label.startsWith('translate-id-only'))gone++;
    if(r.status===429)rateLimited=true;
    const score=Math.max(p.total||0,p.parsedMax);
