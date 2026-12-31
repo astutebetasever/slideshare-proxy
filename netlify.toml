@@ -1,0 +1,9 @@
+[build]
+  publish = "."
+  functions = "netlify/functions"
+
+[[redirects]]
+  from = "/api/slideshare"
+  to = "/.netlify/functions/slideshare-proxy"
+  status = 200
+  force = true
