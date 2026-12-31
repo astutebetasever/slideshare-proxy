@@ -1,12 +1,16 @@
-// slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1]
-// FAST PATH: translate-mirror ID-only URL first (redirects to canonical slug).
-// Search (DuckDuckGo/Bing, Brave/Mojeek fallback) only if that fails.
-// Total slides from metadata; generate every image URL from CDN pattern
-// (works >100). og:image deck group preferred. Width upgrade HEAD-validated.
-// Response includes ms (server time) and route. JSON, CORS: *
+// slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1][&nocache=1]
+// FAST PATH: translate-mirror ID-only first, rotating mirror domains
+// (www/de/pt/es/fr-slideshare-net.translate.goog) x languages
+// (_x_tr_tl=en/es/fr/de/pt/hi/ur), with retry. Search (DDG/Bing,
+// Brave/Mojeek fallback) only if mirror fails. Successful results are
+// cached in-memory (warm instance, 1h) + CDN cache headers.
+// Total from metadata; images pattern-generated (>100 OK); og:image group
+// preferred; width upgrade HEAD-validated. Includes ms/route/cached. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
 const UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36';
+const CACHE=new Map();const TTL=3600e3;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function get(u){const r=await fetch(u,{redirect:'follow',headers:{'User-Agent':UA,'Accept':'text/html,application/xhtml+xml','Accept-Language':'en-US,en;q=0.9'}});return{status:r.status,finalUrl:r.url,html:await r.text()};}
 function decodeAll(s){let out=s.replace(/&amp;/g,'&');for(let i=0;i<3;i++){try{const d=decodeURIComponent(out);if(d===out)break;out=d;}catch{break;}}return out.replace(/\\u002F/gi,'/').replace(/\\\//g,'/');}
 function slugForId(html,id){
@@ -55,6 +59,13 @@ function parse(html){
  const meta=totalFromMetadata(clean,parsedMax);
  return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:og?og[1]:null};
 }
+const MIRROR_HOSTS=['www','de','pt','es','fr'];
+const MIRROR_LANGS=['en','es','fr','de','pt','hi','ur'];
+function mirrorCombos(id,path){
+ const start=id?parseInt(id,10)%35:0;const out=[];
+ for(let i=0;i<7;i++){const h=MIRROR_HOSTS[(start+i)%MIRROR_HOSTS.length];const tl=MIRROR_LANGS[(start+i)%MIRROR_LANGS.length];out.push({host:h,tl,url:'https://'+h+'-slideshare-net.translate.goog'+path+'?_x_tr_sl=auto&_x_tr_tl='+tl+'&_x_tr_hl='+tl});}
+ return out;
+}
 exports.handler=async(event)=>{
  const t0=Date.now();
  if(event.httpMethod==='OPTIONS')return{statusCode:204,headers:CORS,body:''};
@@ -65,36 +76,44 @@ exports.handler=async(event)=>{
  const parts=target.pathname.split('/').filter(Boolean);
  const id=(parts.filter(p=>/^\d+$/.test(p)).pop())||null;
  const givenSlug=parts.length>=2?parts[parts.length-(id?2:1)]:'';
+ const want0=parseInt(q.width,10)||638;
+ const cacheKey=id?id+':'+want0:null;
+ if(cacheKey&&!q.nocache){const hit=CACHE.get(cacheKey);if(hit&&hit.expires>Date.now()){const out={...hit.out,cached:true,ms:Date.now()-t0};if(q.summary)return reply(200,{title:out.title,id,canonicalSlug:out.canonicalSlug,usedSlug:out.usedSlug,total:out.total,count:out.count,parsed:out.parsed,totalVia:out.totalVia,route:out.route,cached:true,ms:out.ms,first:out.images[0],last:out.images[out.images.length-1]});return reply(200,out,{'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=3600, stale-while-revalidate=86400'});}}
  const attempts=[];const tried=new Set();
  let best=null,bestUrl=null,bestFinal=null,route=null,canonical=null;
  const ok=p=>p.slides.length>1||(p.slides.length>=1&&p.total>=p.slides.length);
- async function tryFetch(u,label){
-  if(tried.has(u))return false;tried.add(u);
+ async function tryFetch(u,label,force){
+  if(!force&&tried.has(u))return false;tried.add(u);
   try{const r=await get(u);const p=parse(r.html);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,bytes:r.html.length,ms:Date.now()-t0});
    const score=Math.max(p.total||0,p.parsedMax);
    if(p.slides.length&&(!best||score>Math.max(best.total||0,best.parsedMax))){best=p;bestUrl=u;bestFinal=r.finalUrl;route=label;}
    return ok(p);
   }catch(e){attempts.push({route:label,url:u,error:String((e&&e.message)||e)});return false;}
  }
- const mirror=s=>'https://www-slideshare-net.translate.goog/slideshow/'+s+(id?'/'+id:'')+'?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en';
- // 1) FAST: ID-only translate mirror (redirects to canonical)
+ async function tryMirror(path,label,limit){
+  const combos=mirrorCombos(id,path).slice(0,limit||7);
+  for(let i=0;i<combos.length;i++){
+   if(await tryFetch(combos[i].url,label+':'+combos[i].host+'/'+combos[i].tl))return true;
+   if(i<combos.length-1)await sleep(120*(i+1));
+  }
+  // retry first combo once (transient mirror/rate-limit failures)
+  await sleep(400);
+  return tryFetch(combos[0].url,label+'-retry:'+combos[0].host+'/'+combos[0].tl,true);
+ }
  let done=false;
- if(id)done=await tryFetch('https://www-slideshare-net.translate.goog/slideshow/'+id+'?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en','translate-id-only');
- // 2) given slug on mirror
- if(!done&&id&&givenSlug)done=await tryFetch(mirror(givenSlug),'translate-given-slug');
- // 3) FALLBACK ONLY: search exact ID -> canonical slug -> mirror
- if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryFetch(mirror(canonical),'search-canonical');}
- // 4) slug variants / direct / regional
+ if(id)done=await tryMirror('/slideshow/'+id,'translate-id-only',7);
+ if(!done&&id&&givenSlug)done=await tryMirror('/slideshow/'+givenSlug+'/'+id,'translate-given-slug',3);
+ if(!done&&id){canonical=await canonicalSlug(id,givenSlug,attempts);if(canonical)done=await tryMirror('/slideshow/'+canonical+'/'+id,'search-canonical',3);}
  if(!done){
   const bare=givenSlug.replace(new RegExp('-'+id+'$'),'');
   const slugs=[...new Set([bare,'the-'+bare,bare+'-'+id,'the-'+bare+'-'+id,bare+'-pdf'].filter(Boolean))];
-  for(const s of slugs){if(id&&await tryFetch(mirror(s),'translate-variant')){done=true;break;}}
+  for(const s of slugs){if(id&&await tryMirror('/slideshow/'+s+'/'+id,'translate-variant',2)){done=true;break;}}
   if(!done)done=await tryFetch(target.toString(),'direct');
-  if(!done)for(const h of['de.slideshare.net','pt.slideshare.net']){const u=new URL(target.toString());u.hostname=h;if(await tryFetch(u.toString(),'regional'))break;}
+  if(!done)for(const h of['de.slideshare.net','pt.slideshare.net','es.slideshare.net','fr.slideshare.net']){const u=new URL(target.toString());u.hostname=h;if(await tryFetch(u.toString(),'regional'))break;}
  }
- if(!best||!best.slides.length)return reply(502,{error:'SlideShare fetch returned no slide images',source:target.toString(),id,canonicalSlug:canonical,route,count:0,images:[],slides:[],ms:Date.now()-t0,attempts:q.summary?attempts.filter(a=>a.slug||a.parsed):attempts});
+ if(!best||!best.slides.length)return reply(502,{error:'SlideShare fetch returned no slide images',source:target.toString(),id,canonicalSlug:canonical,route,cached:false,count:0,images:[],slides:[],ms:Date.now()-t0,attempts:q.summary?attempts:attempts});
  const template=best.slides.reduce((a,b)=>b.width>a.width?b:a,best.slides[0]);
- let want=parseInt(q.width,10)||638;
+ let want=want0;
  if(want>template.width){try{const probe=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');const hr=await fetch(probe,{method:'HEAD',headers:{'User-Agent':UA}});if(!hr.ok)want=template.width;}catch{want=template.width;}}
  const total=Math.min(2000,Math.max(best.total||0,best.parsedMax,best.slides.length));
  const byIndex=new Map(best.slides.map(s=>[s.index,s]));
@@ -110,8 +129,9 @@ exports.handler=async(event)=>{
  const usedSlug=finalSlug||canonical||givenSlug;
  if(!canonical)canonical=finalSlug;
  const ms=Date.now()-t0;
- const out={title:best.title,source:target.toString(),canonical:id?'https://www.slideshare.net/slideshow/'+usedSlug+'/'+id:null,canonicalSlug:canonical,usedSlug,id,total,count:slides.length,parsed:best.slides.length,totalVia:best.totalVia,route,ms,images:slides.map(s=>s.url),slides};
- if(q.summary)return reply(200,{title:out.title,id,canonicalSlug:canonical,usedSlug,total,count:out.count,parsed:out.parsed,totalVia:best.totalVia,route,ms,first:slides[0].url,last:slides[slides.length-1].url});
+ const out={title:best.title,source:target.toString(),canonical:id?'https://www.slideshare.net/slideshow/'+usedSlug+'/'+id:null,canonicalSlug:canonical,usedSlug,id,total,count:slides.length,parsed:best.slides.length,totalVia:best.totalVia,route,cached:false,ms,images:slides.map(s=>s.url),slides};
+ if(cacheKey)CACHE.set(cacheKey,{out:{...out},expires:Date.now()+TTL});
+ if(q.summary)return reply(200,{title:out.title,id,canonicalSlug:canonical,usedSlug,total,count:out.count,parsed:out.parsed,totalVia:best.totalVia,route,cached:false,ms,first:slides[0].url,last:slides[slides.length-1].url});
  if(q.debug){out.attempts=attempts;out.fetched=bestUrl;out.finalUrl=bestFinal;out.totalCandidates=best.totalCandidates;out.ogImage=best.ogImage;}
- return reply(200,out,{'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400'});
+ return reply(200,out,{'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=3600, stale-while-revalidate=86400'});
 };
