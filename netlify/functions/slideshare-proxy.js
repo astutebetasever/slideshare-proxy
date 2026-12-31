@@ -1,10 +1,10 @@
 // slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1][&nocache=1]
-// Given-slug mirror FIRST (max 3), ID-only fallback (max 6 mirror combos),
-// early exit 3x ID-only 404/410 or 3x 429 (single 429 retries other
-// host/lang combos with backoff); search fallback (3 queries).
-// Group match: og base/segment/filename-core, final/given/title slug,
-// word-overlap scoring vs slug/title/og-core, or exact og-total group.
-// Wrong groups rejected. 100-cap metadata/probe. Cache 24h/6h. CORS: *
+// Given-slug mirror FIRST (max 3), ID-only fallback (max 6), early exit
+// 3x ID-only 404/410 or 3x 429 (single 429 retries other combos);
+// search fallback. Group: og/slug/title word-overlap or exact og-total.
+// Total: og metadata; if total<=parsedMax (100-cap or lazy HTML with
+// only slide 1), probe pattern existence (HEAD 638, exp+binary) exact.
+// Cache 24h/6h. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const CACHE_HDR={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=86400, stale-while-revalidate=604800'};
 const reply=(s,o,x)=>({statusCode:s,headers:{...CORS,...(x||{})},body:JSON.stringify(o)});
@@ -82,10 +82,11 @@ function parse(html,id,givenSlug,finalSlug){
  return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:ogUrl,groupRejected,groupInfo};
 }
 async function probeTotal(template,parsedMax){
- const urlFor=i=>template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-$2.$3');
+ const pw=Math.min(template.width,638);
+ const urlFor=i=>template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-'+pw+'.$3');
  const exists=async i=>{try{const r=await fetch(urlFor(i),{method:'HEAD',headers:{'User-Agent':UA}});return r.ok;}catch{return false;}};
  if(!(await exists(parsedMax+1)))return parsedMax;
- let lo=parsedMax+1,hi=lo*2;
+ let lo=parsedMax+1,hi=Math.max(lo*2,lo+1);
  while(hi<=2000&&await exists(hi)){lo=hi;hi*=2;}
  hi=Math.min(hi,2001);
  while(lo+1<hi){const mid=Math.floor((lo+hi)/2);if(await exists(mid))lo=mid;else hi=mid;}
@@ -119,7 +120,7 @@ exports.handler=async(event)=>{
  }}
  const attempts=[];const tried=new Set();
  let best=null,bestUrl=null,bestFinal=null,route=null,canonical=null,gone=0,rateLimitedCount=0;
- const ok=p=>p.slides.length>1||(p.slides.length>=1&&p.total>=p.slides.length);
+ const ok=p=>p.slides.length>=1;
  async function tryFetch(u,label){
   if(tried.has(u))return false;tried.add(u);
   try{const r=await get(u);const finalSlug=id?slugForId(r.finalUrl,id):null;const p=parse(r.html,id,givenSlug,finalSlug);attempts.push({route:label,url:u,finalUrl:r.finalUrl,status:r.status,title:p.title,parsed:p.slides.length,parsedMax:p.parsedMax,total:p.total,totalVia:p.totalVia,groupRejected:p.groupRejected,groups:p.groupInfo,ogImage:p.ogImage,bytes:r.html.length,ms:Date.now()-t0});
@@ -160,15 +161,15 @@ exports.handler=async(event)=>{
  if(want>template.width){try{const probe=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');const hr=await fetch(probe,{method:'HEAD',headers:{'User-Agent':UA}});if(!hr.ok)want=template.width;}catch{want=template.width;}}
  let total=Math.min(2000,Math.max(best.total||0,best.parsedMax,best.slides.length));
  let totalVia=best.totalVia;
- if(best.parsedMax>=100&&total<=100){const probed=await probeTotal(template,best.parsedMax);if(probed>total){total=probed;totalVia='probe-101+';}}
+ if(total<=best.parsedMax){const probed=await probeTotal(template,best.parsedMax);if(probed>total){total=probed;totalVia='probe-pattern';}}
  const byIndex=new Map(best.slides.map(s=>[s.index,s]));
  const slides=[];
  for(let i=1;i<=total;i++){
   const s=byIndex.get(i);
   let url=s?s.url:template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-$2.$3');
   const w=s?s.width:template.width;
-  if(w<want)url=url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');
-  slides.push({index:i,width:Math.max(w,want),url});
+  if(w!==want)url=url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');
+  slides.push({index:i,width:want,url});
  }
  const finalSlug=bestFinal&&id?slugForId(bestFinal,id):null;
  const usedSlug=finalSlug||canonical||givenSlug;
