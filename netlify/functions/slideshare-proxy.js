@@ -10,7 +10,11 @@ const UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/12
 async function get(u){const r=await fetch(u,{redirect:'follow',headers:{'User-Agent':UA,'Accept':'text/html,application/xhtml+xml','Accept-Language':'en-US,en;q=0.9'}});return{status:r.status,finalUrl:r.url,html:await r.text()};}
 function decodeAll(s){let out=s.replace(/&amp;/g,'&');for(let i=0;i<3;i++){try{const d=decodeURIComponent(out);if(d===out)break;out=d;}catch{break;}}return out.replace(/\\u002F/gi,'/').replace(/\\\//g,'/');}
 function slugForId(html,id){
- const clean=decodeAll(html);
+ let clean=decodeAll(html);
+ // Bing wraps result URLs as u=a1<base64url>; DuckDuckGo as uddg=<encoded>
+ const blobs=clean.match(/a1[A-Za-z0-9_-]{24,}/g)||[];
+ for(const b of blobs){try{clean+=' '+Buffer.from(b.slice(2),'base64url').toString('utf8');}catch{}}
+ clean=decodeAll(clean);
  const re=new RegExp('slideshare(?:-net\\.translate\\.goog|\\.net)/slideshow/([a-z0-9][a-z0-9-]*)/'+id+'(?![0-9])','gi');
  const counts=new Map();let m;
  while((m=re.exec(clean))){const s=m[1].toLowerCase();counts.set(s,(counts.get(s)||0)+1);}
@@ -19,15 +23,18 @@ function slugForId(html,id){
 }
 async function canonicalSlug(id,slug,attempts){
  const words=slug.replace(/-/g,' ');
- const queries=[
-  ['duckduckgo','https://html.duckduckgo.com/html/?q='+encodeURIComponent('site:slideshare.net/slideshow/ "'+id+'"')],
-  ['duckduckgo-lite','https://lite.duckduckgo.com/lite/?q='+encodeURIComponent('slideshare '+words+' '+id)],
-  ['bing','https://www.bing.com/search?q='+encodeURIComponent('site:slideshare.net/slideshow/ "'+id+'"')],
-  ['bing','https://www.bing.com/search?q='+encodeURIComponent('slideshare '+words+' '+id)]
+ const qs=[
+  ['duckduckgo','site:slideshare.net/slideshow/ "'+id+'"'],
+  ['duckduckgo-lite','slideshare "'+words+'" '+id],
+  ['duckduckgo','"'+id+'" slideshare.net/slideshow'],
+  ['bing','site:slideshare.net/slideshow/ "'+id+'"'],
+  ['bing','slideshare "'+words+'" '+id],
+  ['bing','inurl:'+id+' slideshare']
  ];
- for(const[engine,u]of queries){
-  try{const r=await get(u);const s=slugForId(r.html,id);attempts.push({search:engine,status:r.status,bytes:r.html.length,slug:s});if(s)return s;}
-  catch(e){attempts.push({search:engine,error:String((e&&e.message)||e)});}
+ for(const[engine,query]of qs){
+  const u=engine==='bing'?'https://www.bing.com/search?q='+encodeURIComponent(query):engine==='duckduckgo-lite'?'https://lite.duckduckgo.com/lite/?q='+encodeURIComponent(query):'https://html.duckduckgo.com/html/?q='+encodeURIComponent(query);
+  try{const r=await get(u);const s=slugForId(r.html,id);attempts.push({search:engine,query,status:r.status,bytes:r.html.length,slug:s});if(s)return s;}
+  catch(e){attempts.push({search:engine,query,error:String((e&&e.message)||e)});}
  }
  return null;
 }
