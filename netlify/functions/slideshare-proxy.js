@@ -1,9 +1,8 @@
 // slideshare-proxy (Netlify): GET /.netlify/functions/slideshare-proxy?url=<slideshare-url>[&width=638][&debug=1][&summary=1][&nocache=1]
 // Given-slug mirror FIRST (max 3), ID-only fallback (max 6), early exit
-// 3x ID-only 404/410 or 3x 429 (single 429 retries other combos);
-// search fallback. Group: og/slug/title word-overlap or exact og-total.
-// Total: og metadata; if total<=parsedMax (100-cap or lazy HTML with
-// only slide 1), probe pattern existence (HEAD 638, exp+binary) exact.
+// 3x ID-only 404/410 or 3x 429; search fallback. Group word-overlap.
+// Total: og metadata; if total<=parsedMax probe pattern (HEAD exp+binary).
+// Width/quality-segment validated by HEAD (2048=/75/ vs 638=/85/ etc).
 // Cache 24h/6h. CORS: *
 const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json; charset=utf-8'};
 const CACHE_HDR={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400','Netlify-CDN-Cache-Control':'public, s-maxage=86400, stale-while-revalidate=604800'};
@@ -12,6 +11,7 @@ const UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/12
 const CACHE=new Map();const TTL=86400e3;const NEG_TTL=21600e3;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function get(u){const r=await fetch(u,{redirect:'follow',headers:{'User-Agent':UA,'Accept':'text/html,application/xhtml+xml','Accept-Language':'en-US,en;q=0.9'}});return{status:r.status,finalUrl:r.url,html:await r.text()};}
+async function headOk(u){try{const r=await fetch(u,{method:'HEAD',headers:{'User-Agent':UA}});return r.ok;}catch{return false;}}
 function decodeAll(s){let out=s.replace(/&amp;/g,'&');for(let i=0;i<3;i++){try{const d=decodeURIComponent(out);if(d===out)break;out=d;}catch{break;}}return out.replace(/\\u002F/gi,'/').replace(/\\\//g,'/');}
 function slugForId(html,id){
  let clean=decodeAll(html);
@@ -81,10 +81,18 @@ function parse(html,id,givenSlug,finalSlug){
  const groupInfo=[...groups.entries()].map(([b,g])=>({base:b.slice(-70),size:g.size,max:Math.max(...g.keys())})).sort((a,b)=>b.size-a.size).slice(0,5);
  return{title:tm?tm[1].trim():null,slides,parsedMax,total:meta.total,totalVia:meta.via,totalCandidates:meta.candidates,ogImage:ogUrl,groupRejected,groupInfo};
 }
-async function probeTotal(template,parsedMax){
+const segOf=u=>{const m=u.match(/slidesharecdn\.com\/[^/]+\/(\d{2})\//i);return m?m[1]:null;};
+const withSeg=(u,seg)=>seg?u.replace(/(slidesharecdn\.com\/[^/]+\/)\d{2}(\/)/i,'$1'+seg+'$2'):u;
+async function resolveSegment(template,want){
+ const orig=segOf(template.url);if(!orig)return null;
+ const base=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');
+ for(const seg of[...new Set([orig,'85','95','75'])]){if(await headOk(withSeg(base,seg)))return seg;}
+ return orig;
+}
+async function probeTotal(template,parsedMax,seg){
  const pw=Math.min(template.width,638);
- const urlFor=i=>template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-'+pw+'.$3');
- const exists=async i=>{try{const r=await fetch(urlFor(i),{method:'HEAD',headers:{'User-Agent':UA}});return r.ok;}catch{return false;}};
+ const urlFor=i=>withSeg(template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-'+pw+'.$3'),seg);
+ const exists=i=>headOk(urlFor(i));
  if(!(await exists(parsedMax+1)))return parsedMax;
  let lo=parsedMax+1,hi=Math.max(lo*2,lo+1);
  while(hi<=2000&&await exists(hi)){lo=hi;hi*=2;}
@@ -158,10 +166,12 @@ exports.handler=async(event)=>{
  if(!best||!best.slides.length)return fail();
  const template=best.slides.reduce((a,b)=>b.width>a.width?b:a,best.slides[0]);
  let want=want0;
- if(want>template.width){try{const probe=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');const hr=await fetch(probe,{method:'HEAD',headers:{'User-Agent':UA}});if(!hr.ok)want=template.width;}catch{want=template.width;}}
+ if(want>template.width){const probe=template.url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');if(!(await headOk(probe)))want=template.width;}
+ let seg=segOf(template.url);
+ if(want!==template.width)seg=await resolveSegment(template,want);
  let total=Math.min(2000,Math.max(best.total||0,best.parsedMax,best.slides.length));
  let totalVia=best.totalVia;
- if(total<=best.parsedMax){const probed=await probeTotal(template,best.parsedMax);if(probed>total){total=probed;totalVia='probe-pattern';}}
+ if(total<=best.parsedMax){const probed=await probeTotal(template,best.parsedMax,seg);if(probed>total){total=probed;totalVia='probe-pattern';}}
  const byIndex=new Map(best.slides.map(s=>[s.index,s]));
  const slides=[];
  for(let i=1;i<=total;i++){
@@ -169,6 +179,7 @@ exports.handler=async(event)=>{
   let url=s?s.url:template.url.replace(/-(\d+)-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+i+'-$2.$3');
   const w=s?s.width:template.width;
   if(w!==want)url=url.replace(/-(\d+)\.(jpg|jpeg|png|webp)/i,'-'+want+'.$2');
+  url=withSeg(url,seg);
   slides.push({index:i,width:want,url});
  }
  const finalSlug=bestFinal&&id?slugForId(bestFinal,id):null;
